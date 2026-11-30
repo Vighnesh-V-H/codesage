@@ -9,8 +9,14 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     Distance,
+    FieldCondition,
+    Filter,
+    MatchTextAny,
     PointStruct,
     ScoredPoint,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
     VectorParams,
 )
 
@@ -22,6 +28,8 @@ logger = logging.getLogger(__name__)
 class QdrantService:
     def __init__(self, client: QdrantClient) -> None:
         self.client = client
+        self._text_indexed_collections: set[str] = set()
+        self._text_index_failed_collections: set[str] = set()
 
     def create_collection(
         self,
@@ -50,6 +58,7 @@ class QdrantService:
                         f"{existing_size}, but the current embedding size is "
                         f"{vector_size}. Use a versioned collection and re-embed."
                     )
+            self.ensure_text_index(collection_name)
             return
 
         if vector_size is None:
@@ -78,6 +87,89 @@ class QdrantService:
             "Collection '%s' created successfully.",
             collection_name,
         )
+        self.ensure_text_index(collection_name)
+
+    def ensure_text_index(self, collection_name: str) -> bool:
+        """Ensure Qdrant can use its indexed full-text filter for lexical retrieval."""
+        if collection_name in self._text_indexed_collections:
+            return True
+        if collection_name in self._text_index_failed_collections:
+            return False
+
+        create_index = getattr(self.client, "create_payload_index", None)
+        if create_index is None:
+            logger.debug("Qdrant client does not support payload text indexes.")
+            self._text_index_failed_collections.add(collection_name)
+            return False
+
+        try:
+            create_index(
+                collection_name=collection_name,
+                field_name="text",
+                field_schema=TextIndexParams(
+                    type=TextIndexType.TEXT,
+                    tokenizer=TokenizerType.WORD,
+                    min_token_len=1,
+                    max_token_len=64,
+                    lowercase=True,
+                    ascii_folding=True,
+                    enable_hnsw=True,
+                ),
+                wait=True,
+            )
+            self._text_indexed_collections.add(collection_name)
+            logger.info("Ensured full-text payload index for '%s'.", collection_name)
+            return True
+        except Exception:
+            # Index creation is an optimization; dense retrieval must remain usable
+            # if the Qdrant deployment disallows text indexing.
+            logger.warning(
+                "Could not create Qdrant text index for '%s'; lexical search is disabled.",
+                collection_name,
+                exc_info=True,
+            )
+            self._text_index_failed_collections.add(collection_name)
+            return False
+
+    def search_text_points(
+        self,
+        collection_name: str,
+        query: str,
+        query_vector: list[float],
+        top_k: int = 50,
+    ) -> list[ScoredPoint] | None:
+        """Retrieve dense-ranked matches, or ``None`` when text search is unavailable."""
+        if not query.strip():
+            return []
+
+        if not self.ensure_text_index(collection_name):
+            return None
+
+        try:
+            response = self.client.query_points(
+                collection_name=collection_name,
+                query=query_vector,
+                query_filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="text",
+                            match=MatchTextAny(text_any=query[:2048]),
+                        )
+                    ]
+                ),
+                limit=top_k,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception:
+            logger.warning(
+                "Qdrant indexed lexical search failed for '%s'; using the BM25 fallback.",
+                collection_name,
+                exc_info=True,
+            )
+            return None
+
+        return response.points
 
     def build_points(
         self,

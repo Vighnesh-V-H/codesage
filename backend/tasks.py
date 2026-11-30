@@ -55,36 +55,34 @@ def embed_repo_task(self, repo_url: str):
         raise ValueError(f"Cloned repository path is not a directory: {repo_path}")
     repo_id = get_repo_id(repo_url)
 
-    all_chunks = []
-    for file_path in walk_repository(repo_path):
-        lang = detect_language(file_path)
+    def iter_chunks():
+        for file_path in walk_repository(repo_path):
+            lang = detect_language(file_path)
 
-        if lang.value == "unknown":
-            continue
-        try:
-            source = file_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        all_chunks.extend(chunker.chunk_file(
-            source, lang.value, str(file_path)))
+            if lang.value == "unknown":
+                continue
+            try:
+                source = file_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            relative_path = file_path.relative_to(repo_path).as_posix()
+            yield from chunker.chunk_file(source, lang.value, relative_path)
 
-    deduped = list(dedup_stream(iter(all_chunks)))
+    chunks_embedded = vector_store.store_embeddings(
+        collection_name=repo_id,
+        chunks=dedup_stream(iter_chunks()),
+        model=config.EMBEDDING_MODEL,
+    )
 
-    if not deduped:
+    if not chunks_embedded:
         return {
             "repo_id": repo_id,
             "chunks_embedded": 0,
             "message": "No embeddable code chunks found.",
         }
 
-    vector_store.store_embeddings(
-        collection_name=repo_id,
-        chunks=deduped,
-        model=config.EMBEDDING_MODEL,
-    )
-
     return {
         "repo_id": repo_id,
-        "chunks_embedded": len(deduped),
-        "message": f"Embedded {len(deduped)} chunks into collection '{repo_id}'.",
+        "chunks_embedded": chunks_embedded,
+        "message": f"Embedded {chunks_embedded} chunks into collection '{repo_id}'.",
     }
