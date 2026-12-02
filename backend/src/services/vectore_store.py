@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import copy
 import logging
-import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +16,7 @@ from src.chunking.models import Chunk
 from src.core.config import config
 from src.embed.embedder import EmbeddingService
 from src.qdrant.qdrant import QdrantService
+from src.qdrant.text_search import tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -28,19 +29,7 @@ _RRF_K = 60
 
 def _tokens(text: str) -> list[str]:
     """Tokenize prose and common code identifiers for the BM25 fallback."""
-    raw_tokens = re.findall(r"[a-zA-Z_][a-zA-Z_0-9]*|[\u4e00-\u9fff]|\d+", text)
-    tokens: list[str] = []
-    for raw_token in raw_tokens:
-        token = raw_token.lower()
-        tokens.append(token)
-        # Preserve whole identifiers while making camelCase and snake_case
-        # components independently searchable.
-        tokens.extend(
-            part.lower()
-            for part in re.split(r"[_\d]+|(?<=[a-z0-9])(?=[A-Z])", raw_token)
-            if part and part.lower() != token
-        )
-    return tokens
+    return tokenize(text)
 
 
 class VectorStore:
@@ -134,56 +123,90 @@ class VectorStore:
         """Embed and upsert chunks in bounded batches to limit worker memory use."""
         self._invalidate_collection_caches(collection_name)
         resolved_batch_size = max(1, batch_size or config.RAG_CHUNK_BATCH_SIZE)
+        staging_collection = (
+            f"{collection_name}__staging_{uuid.uuid4().hex[:12]}"
+        )
         iterator = iter(chunks)
         stored_count = 0
         collection_ready = False
+        indexing_complete = False
+        published = False
 
-        while True:
-            chunk_batch: list[Chunk] = []
-            try:
-                for _ in range(resolved_batch_size):
-                    chunk_batch.append(next(iterator))
-            except StopIteration:
-                pass
+        try:
+            while True:
+                chunk_batch: list[Chunk] = []
+                try:
+                    for _ in range(resolved_batch_size):
+                        chunk_batch.append(next(iterator))
+                except StopIteration:
+                    pass
 
-            if not chunk_batch:
-                break
+                if not chunk_batch:
+                    break
 
-            embeddings = self.embedding_service.get_embeddings(
-                chunk_batch,
-                model=model,
-                input_type="passage",
-            )
-            if len(embeddings) != len(chunk_batch):
-                raise ValueError(
-                    f"Embedding count ({len(embeddings)}) does not match "
-                    f"chunk count ({len(chunk_batch)}); refusing to misalign stored data"
+                embeddings = self.embedding_service.get_embeddings(
+                    chunk_batch,
+                    model=model,
+                    input_type="passage",
+                )
+                if len(embeddings) != len(chunk_batch):
+                    raise ValueError(
+                        f"Embedding count ({len(embeddings)}) does not match "
+                        f"chunk count ({len(chunk_batch)}); refusing to misalign stored data"
+                    )
+
+                if not collection_ready:
+                    self.qdrant_service.create_collection(
+                        collection_name=staging_collection,
+                        vector_size=len(embeddings[0]),
+                    )
+                    collection_ready = True
+
+                points = self.qdrant_service.build_points(
+                    chunks=chunk_batch,
+                    embeddings=embeddings,
+                )
+                if len(points) != len(chunk_batch):
+                    raise ValueError("Qdrant point count does not match the chunk batch")
+                self.qdrant_service.upsert_points(
+                    collection_name=staging_collection,
+                    points=points,
+                )
+                stored_count += len(chunk_batch)
+                logger.info(
+                    "Indexed batch of %d chunks in '%s' (%d total).",
+                    len(chunk_batch),
+                    staging_collection,
+                    stored_count,
                 )
 
-            if not collection_ready:
-                self.qdrant_service.create_collection(
+            indexing_complete = True
+            if stored_count:
+                self.qdrant_service.publish_collection(
                     collection_name=collection_name,
-                    vector_size=len(embeddings[0]),
+                    staging_collection=staging_collection,
                 )
-                collection_ready = True
-
-            points = self.qdrant_service.build_points(
-                chunks=chunk_batch,
-                embeddings=embeddings,
-            )
-            if len(points) != len(chunk_batch):
-                raise ValueError("Qdrant point count does not match the chunk batch")
-            self.qdrant_service.upsert_points(
-                collection_name=collection_name,
-                points=points,
-            )
-            stored_count += len(chunk_batch)
-            logger.info(
-                "Indexed batch of %d chunks in '%s' (%d total).",
-                len(chunk_batch),
-                collection_name,
-                stored_count,
-            )
+                published = True
+        finally:
+            if collection_ready and not published:
+                if indexing_complete:
+                    # Publishing may have failed after the alias swap. Keep the
+                    # complete staging data instead of deleting live vectors.
+                    logger.warning(
+                        "Publishing '%s' failed; retaining staging collection '%s'.",
+                        collection_name,
+                        staging_collection,
+                    )
+                else:
+                    try:
+                        self.qdrant_service.delete_collection(staging_collection)
+                    except Exception:
+                        logger.warning(
+                            "Could not discard failed staging collection '%s'.",
+                            staging_collection,
+                            exc_info=True,
+                        )
+            self._invalidate_collection_caches(collection_name)
 
         logger.info("Indexed %d chunks in collection '%s'.", stored_count, collection_name)
         return stored_count

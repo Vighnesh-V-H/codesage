@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from src.qdrant.qdrant import QdrantService
 from src.services.vectore_store import VectorStore
 
 
@@ -73,3 +74,51 @@ def test_lexical_corpus_and_bm25_index_are_cached_then_refreshed():
     store._lexical_corpus["repo"] = (0.0, cached[1], cached[2], cached[3])
     store.retrieve_results("query", "repo")
     assert qdrant.scroll_calls == 2
+
+
+class FakeTextIndexClient:
+    def __init__(self, points):
+        self.points = points
+
+    def get_collection(self, collection_name):
+        return SimpleNamespace(payload_schema={"text": object()})
+
+    def query_batch_points(self, collection_name, requests):
+        responses = []
+        for request in requests:
+            term = request.filter.must[0].match.text
+            matches = [
+                point
+                for point in self.points
+                if term in point.payload["text"]
+            ]
+            responses.append(
+                SimpleNamespace(points=matches[: request.limit])
+            )
+        return responses
+
+
+def test_indexed_lexical_search_promotes_rare_identifier_matches():
+    points = [
+        SimpleNamespace(
+            id=f"common-{index}",
+            payload={"text": "common word document"},
+        )
+        for index in range(60)
+    ]
+    points.append(
+        SimpleNamespace(
+            id="identifier",
+            payload={"text": "rare_identifier implementation"},
+        )
+    )
+    service = QdrantService(FakeTextIndexClient(points))
+
+    results = service.search_text_points(
+        "repo",
+        "common rare_identifier",
+        [0.1, 0.2],
+        top_k=5,
+    )
+
+    assert results[0].id == "identifier"
