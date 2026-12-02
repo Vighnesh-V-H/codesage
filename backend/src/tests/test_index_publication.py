@@ -83,9 +83,10 @@ def test_store_embeddings_discards_staging_collection_when_a_later_batch_fails()
 
 
 class RecordingAliasClient:
-    def __init__(self, aliases=None, collections=None):
+    def __init__(self, aliases=None, collections=None, fail_alias_updates=False):
         self.aliases = dict(aliases or {})
         self.collections = set(collections or ())
+        self.fail_alias_updates = fail_alias_updates
         self.operations = []
         self.deleted = []
 
@@ -101,7 +102,16 @@ class RecordingAliasClient:
         )
 
     def update_collection_aliases(self, change_aliases_operations):
+        if self.fail_alias_updates:
+            raise RuntimeError("alias update failed")
         self.operations = list(change_aliases_operations)
+        for operation in self.operations:
+            if isinstance(operation, DeleteAliasOperation):
+                self.aliases.pop(operation.delete_alias.alias_name, None)
+            elif isinstance(operation, CreateAliasOperation):
+                self.aliases[operation.create_alias.alias_name] = (
+                    operation.create_alias.collection_name
+                )
 
     def collection_exists(self, collection_name):
         return (
@@ -150,8 +160,39 @@ def test_publish_collection_replaces_legacy_real_collection_with_alias():
 
     service.publish_collection("repo", "staging")
 
+    # The legacy collection must stay reachable until its replacement alias
+    # exists, so the alias is created first and the collection removed after.
+    assert client.aliases == {"repo__current": "staging"}
     assert client.deleted == ["repo"]
     assert len(client.operations) == 1
     assert isinstance(client.operations[0], CreateAliasOperation)
-    assert client.operations[0].create_alias.alias_name == "repo"
+    assert client.operations[0].create_alias.alias_name == "repo__current"
     assert client.operations[0].create_alias.collection_name == "staging"
+
+
+def test_failed_legacy_migration_keeps_the_previous_collection_searchable():
+    client = RecordingAliasClient(
+        collections={"repo", "staging"},
+        fail_alias_updates=True,
+    )
+    service = QdrantService(client)
+
+    with pytest.raises(RuntimeError):
+        service.publish_collection("repo", "staging")
+
+    assert "repo" in client.collections
+    assert client.deleted == []
+    assert client.aliases == {}
+
+
+def test_resolve_collection_name_finds_aliases_and_legacy_collections():
+    client = RecordingAliasClient(
+        aliases={"repo__current": "staging", "legacy": "staging"},
+        collections={"unmigrated"},
+    )
+    service = QdrantService(client)
+
+    assert service.resolve_collection_name("repo") == "repo__current"
+    assert service.resolve_collection_name("legacy") == "legacy"
+    assert service.resolve_collection_name("unmigrated") == "unmigrated"
+    assert service.resolve_collection_name("missing") is None

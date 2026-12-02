@@ -31,6 +31,8 @@ from src.qdrant.text_search import query_terms, rank_text_candidates
 
 logger = logging.getLogger(__name__)
 
+_CURRENT_COLLECTION_ALIAS_SUFFIX = "__current"
+
 
 class QdrantService:
     def __init__(self, client: QdrantClient) -> None:
@@ -244,50 +246,101 @@ class QdrantService:
     ) -> None:
         """Atomically expose a fully indexed staging collection under a stable name."""
         alias_targets = self._alias_targets()
-        if collection_name in alias_targets:
-            previous_collection = alias_targets[collection_name]
+        published_alias = self._published_alias_name(
+            collection_name,
+            alias_targets,
+        )
+
+        if published_alias in alias_targets:
+            previous_collection = alias_targets[published_alias]
             self._update_aliases(
                 [
                     DeleteAliasOperation(
-                        delete_alias=DeleteAlias(alias_name=collection_name)
+                        delete_alias=DeleteAlias(alias_name=published_alias)
                     ),
                     CreateAliasOperation(
                         create_alias=CreateAlias(
                             collection_name=staging_collection,
-                            alias_name=collection_name,
+                            alias_name=published_alias,
                         )
                     ),
                 ]
             )
             if previous_collection != staging_collection:
-                try:
-                    self._delete_collection_if_exists(previous_collection)
-                except Exception:
-                    logger.warning(
-                        "Published '%s' but could not delete previous collection '%s'.",
-                        collection_name,
-                        previous_collection,
-                        exc_info=True,
-                    )
-            return
-
-        # Migrate a legacy real collection after the replacement is complete.
-        if self.client.collection_exists(collection_name=collection_name):
-            self.client.delete_collection(collection_name=collection_name)
-
-        self._update_aliases(
-            [
-                CreateAliasOperation(
-                    create_alias=CreateAlias(
-                        collection_name=staging_collection,
-                        alias_name=collection_name,
-                    )
+                self._delete_collection_quietly(
+                    previous_collection,
+                    f"previous collection for '{published_alias}'",
                 )
-            ]
-        )
+        else:
+            self._update_aliases(
+                [
+                    CreateAliasOperation(
+                        create_alias=CreateAlias(
+                            collection_name=staging_collection,
+                            alias_name=published_alias,
+                        )
+                    )
+                ]
+            )
+
+        if published_alias != collection_name:
+            # A legacy real collection is still reachable as a fallback until
+            # the alias above exists. It is safe to remove it only now.
+            self._delete_collection_quietly(
+                collection_name,
+                f"legacy collection for '{published_alias}'",
+            )
+
+    def resolve_collection_name(self, collection_name: str) -> str | None:
+        """Return the live collection or alias for a repository's collection name."""
+        alias_targets = self._alias_targets()
+        current_alias = self._current_alias_name(collection_name)
+        if current_alias in alias_targets:
+            return current_alias
+        if collection_name in alias_targets:
+            return collection_name
+        if self.client.collection_exists(collection_name=collection_name):
+            return collection_name
+        return None
 
     def delete_collection(self, collection_name: str) -> None:
         self._delete_collection_if_exists(collection_name)
+
+    @staticmethod
+    def _current_alias_name(collection_name: str) -> str:
+        return f"{collection_name}{_CURRENT_COLLECTION_ALIAS_SUFFIX}"
+
+    def _published_alias_name(
+        self,
+        collection_name: str,
+        alias_targets: dict[str, str],
+    ) -> str:
+        current_alias = self._current_alias_name(collection_name)
+        if current_alias in alias_targets:
+            return current_alias
+        if collection_name in alias_targets:
+            return collection_name
+        if self.client.collection_exists(collection_name=collection_name):
+            # A real collection already owns the stable name. Publish through
+            # a separate alias so the old index remains reachable until the
+            # replacement alias exists.
+            return current_alias
+        return collection_name
+
+    def _delete_collection_quietly(
+        self,
+        collection_name: str,
+        description: str,
+    ) -> None:
+        try:
+            self._delete_collection_if_exists(collection_name)
+        except Exception:
+            logger.warning(
+                "Could not delete %s '%s'.",
+                description,
+                collection_name,
+                exc_info=True,
+            )
 
     def _alias_targets(self) -> dict[str, str]:
         get_aliases = getattr(self.client, "get_aliases", None)

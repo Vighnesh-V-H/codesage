@@ -312,6 +312,13 @@ class VectorStore:
         # Backwards-compatible fallback for adapters without Qdrant full-text search.
         return self._bm25_candidates(query, collection_name, candidate_limit)
 
+    def _resolve_collection_name(self, collection_name: str) -> str:
+        """Resolve a logical repository name to its live collection or alias."""
+        resolver = getattr(self.qdrant_service, "resolve_collection_name", None)
+        if resolver is None:
+            return collection_name
+        return resolver(collection_name) or collection_name
+
     def retrieve_results(
         self,
         query: str,
@@ -327,7 +334,12 @@ class VectorStore:
             logger.debug("Returning cached retrieval results for '%s'.", collection_name)
             return cached_results
 
-        logger.info("Starting retrieval from collection '%s'.", collection_name)
+        resolved_collection_name = self._resolve_collection_name(collection_name)
+        logger.info(
+            "Starting retrieval from collection '%s' (resolved as '%s').",
+            collection_name,
+            resolved_collection_name,
+        )
         query_embedding = self._get_query_embedding(normalized_query, model)
         rerank_limit = max(1, config.RAG_RERANK_CANDIDATE_LIMIT or _RERANK_CANDIDATE_LIMIT)
         candidate_limit = min(max(top_k * 10, rerank_limit), 200)
@@ -336,7 +348,7 @@ class VectorStore:
         # the slower path rather than the sum of dense and lexical request times.
         dense_future = self._retrieval_executor.submit(
             self.qdrant_service.query_points,
-            collection_name=collection_name,
+            collection_name=resolved_collection_name,
             query_vector=query_embedding,
             top_k=candidate_limit,
         )
@@ -344,7 +356,7 @@ class VectorStore:
             self._lexical_candidates,
             normalized_query,
             query_embedding,
-            collection_name,
+            resolved_collection_name,
             candidate_limit,
         )
         dense_results = dense_future.result()

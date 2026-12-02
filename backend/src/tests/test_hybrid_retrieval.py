@@ -76,6 +76,32 @@ def test_lexical_corpus_and_bm25_index_are_cached_then_refreshed():
     assert qdrant.scroll_calls == 2
 
 
+class AliasAwareQdrantService(FakeQdrantService):
+    def __init__(self, points):
+        super().__init__(points)
+        self.queried_collections = []
+
+    def resolve_collection_name(self, collection_name):
+        return f"{collection_name}__current"
+
+    def query_points(self, **kwargs):
+        self.queried_collections.append(kwargs["collection_name"])
+        return []
+
+    def scroll_points(self, collection_name, limit, offset):
+        self.queried_collections.append(collection_name)
+        return super().scroll_points(collection_name, limit, offset)
+
+
+def test_retrieval_queries_the_resolved_live_collection():
+    qdrant = AliasAwareQdrantService([_record("match", "query match")])
+    store = VectorStore(FakeEmbeddingService(), qdrant, reranker=FakeReranker())
+
+    store.retrieve_results("query", "repo")
+
+    assert set(qdrant.queried_collections) == {"repo__current"}
+
+
 class FakeTextIndexClient:
     def __init__(self, points):
         self.points = points
