@@ -3,25 +3,42 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
+    CreateAlias,
+    CreateAliasOperation,
+    DeleteAlias,
+    DeleteAliasOperation,
     Distance,
+    FieldCondition,
+    Filter,
+    MatchText,
+    MatchTextAny,
     PointStruct,
+    QueryRequest,
     ScoredPoint,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
     VectorParams,
 )
 
 from src.chunking.models import Chunk
+from src.qdrant.text_search import query_terms, rank_text_candidates
 
 logger = logging.getLogger(__name__)
+
+_CURRENT_COLLECTION_ALIAS_SUFFIX = "__current"
 
 
 class QdrantService:
     def __init__(self, client: QdrantClient) -> None:
         self.client = client
+        self._text_indexed_collections: set[str] = set()
+        self._text_index_failed_collections: set[str] = set()
 
     def create_collection(
         self,
@@ -50,6 +67,7 @@ class QdrantService:
                         f"{existing_size}, but the current embedding size is "
                         f"{vector_size}. Use a versioned collection and re-embed."
                     )
+            self.ensure_text_index(collection_name)
             return
 
         if vector_size is None:
@@ -78,6 +96,278 @@ class QdrantService:
             "Collection '%s' created successfully.",
             collection_name,
         )
+        self.ensure_text_index(collection_name)
+
+    def ensure_text_index(self, collection_name: str) -> bool:
+        """Ensure Qdrant can use its indexed full-text filter for lexical retrieval."""
+        if collection_name in self._text_indexed_collections:
+            return True
+        if collection_name in self._text_index_failed_collections:
+            return False
+
+        try:
+            collection = self.client.get_collection(collection_name)
+            payload_schema = getattr(collection, "payload_schema", None) or {}
+            if "text" in payload_schema:
+                self._text_indexed_collections.add(collection_name)
+                return True
+        except Exception:
+            logger.debug(
+                "Could not inspect the payload schema for '%s'.",
+                collection_name,
+                exc_info=True,
+            )
+
+        create_index = getattr(self.client, "create_payload_index", None)
+        if create_index is None:
+            logger.debug("Qdrant client does not support payload text indexes.")
+            self._text_index_failed_collections.add(collection_name)
+            return False
+
+        try:
+            create_index(
+                collection_name=collection_name,
+                field_name="text",
+                field_schema=TextIndexParams(
+                    type=TextIndexType.TEXT,
+                    tokenizer=TokenizerType.WORD,
+                    min_token_len=1,
+                    max_token_len=64,
+                    lowercase=True,
+                    ascii_folding=True,
+                    enable_hnsw=True,
+                ),
+                wait=True,
+            )
+            self._text_indexed_collections.add(collection_name)
+            logger.info("Ensured full-text payload index for '%s'.", collection_name)
+            return True
+        except Exception:
+            # Index creation is an optimization; dense retrieval must remain usable
+            # if the Qdrant deployment disallows text indexing.
+            logger.warning(
+                "Could not create Qdrant text index for '%s'; lexical search is disabled.",
+                collection_name,
+                exc_info=True,
+            )
+            self._text_index_failed_collections.add(collection_name)
+            return False
+
+    def search_text_points(
+        self,
+        collection_name: str,
+        query: str,
+        query_vector: list[float],
+        top_k: int = 50,
+    ) -> list[ScoredPoint] | None:
+        """Retrieve word-ranked matches, or ``None`` when text search is unavailable."""
+        if not query.strip():
+            return []
+
+        if not self.ensure_text_index(collection_name):
+            return None
+
+        terms = query_terms(query)
+        if not terms:
+            return []
+
+        # Query each term independently so a common word cannot consume every
+        # candidate slot before a rare identifier is considered. The union is
+        # then ranked by BM25 word matches rather than dense similarity.
+        per_term_limit = max(10, min(top_k, 50))
+        try:
+            batch_query = getattr(self.client, "query_batch_points", None)
+            if batch_query is not None:
+                responses = batch_query(
+                    collection_name=collection_name,
+                    requests=[
+                        QueryRequest(
+                            query=query_vector,
+                            filter=Filter(
+                                must=[
+                                    FieldCondition(
+                                        key="text",
+                                        match=MatchText(text=term),
+                                    )
+                                ]
+                            ),
+                            limit=per_term_limit,
+                            with_payload=True,
+                            with_vector=False,
+                        )
+                        for term in terms
+                    ],
+                )
+                candidates = [
+                    point
+                    for response in responses
+                    for point in response.points
+                ]
+            else:
+                response = self.client.query_points(
+                    collection_name=collection_name,
+                    query=query_vector,
+                    query_filter=Filter(
+                        must=[
+                            FieldCondition(
+                                key="text",
+                                match=MatchTextAny(text_any=query[:2048]),
+                            )
+                        ]
+                    ),
+                    limit=max(top_k, per_term_limit * len(terms)),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                candidates = response.points
+        except Exception:
+            logger.warning(
+                "Qdrant indexed lexical search failed for '%s'; using the BM25 fallback.",
+                collection_name,
+                exc_info=True,
+            )
+            return None
+
+        deduplicated: dict[object, ScoredPoint] = {}
+        for point in candidates:
+            if (point.payload or {}).get("text"):
+                deduplicated.setdefault(point.id, point)
+
+        return rank_text_candidates(
+            query,
+            list(deduplicated.values()),
+            top_k,
+        )
+
+    def publish_collection(
+        self,
+        collection_name: str,
+        staging_collection: str,
+    ) -> None:
+        """Atomically expose a fully indexed staging collection under a stable name."""
+        alias_targets = self._alias_targets()
+        published_alias = self._published_alias_name(
+            collection_name,
+            alias_targets,
+        )
+
+        if published_alias in alias_targets:
+            previous_collection = alias_targets[published_alias]
+            self._update_aliases(
+                [
+                    DeleteAliasOperation(
+                        delete_alias=DeleteAlias(alias_name=published_alias)
+                    ),
+                    CreateAliasOperation(
+                        create_alias=CreateAlias(
+                            collection_name=staging_collection,
+                            alias_name=published_alias,
+                        )
+                    ),
+                ]
+            )
+            if previous_collection != staging_collection:
+                self._delete_collection_quietly(
+                    previous_collection,
+                    f"previous collection for '{published_alias}'",
+                )
+        else:
+            self._update_aliases(
+                [
+                    CreateAliasOperation(
+                        create_alias=CreateAlias(
+                            collection_name=staging_collection,
+                            alias_name=published_alias,
+                        )
+                    )
+                ]
+            )
+
+        if published_alias != collection_name:
+            # A legacy real collection is still reachable as a fallback until
+            # the alias above exists. It is safe to remove it only now.
+            self._delete_collection_quietly(
+                collection_name,
+                f"legacy collection for '{published_alias}'",
+            )
+
+    def resolve_collection_name(self, collection_name: str) -> str | None:
+        """Return the live collection or alias for a repository's collection name."""
+        alias_targets = self._alias_targets()
+        current_alias = self._current_alias_name(collection_name)
+        if current_alias in alias_targets:
+            return current_alias
+        if collection_name in alias_targets:
+            return collection_name
+        if self.client.collection_exists(collection_name=collection_name):
+            return collection_name
+        return None
+
+    def delete_collection(self, collection_name: str) -> None:
+        self._delete_collection_if_exists(collection_name)
+
+    @staticmethod
+    def _current_alias_name(collection_name: str) -> str:
+        return f"{collection_name}{_CURRENT_COLLECTION_ALIAS_SUFFIX}"
+
+    def _published_alias_name(
+        self,
+        collection_name: str,
+        alias_targets: dict[str, str],
+    ) -> str:
+        current_alias = self._current_alias_name(collection_name)
+        if current_alias in alias_targets:
+            return current_alias
+        if collection_name in alias_targets:
+            return collection_name
+        if self.client.collection_exists(collection_name=collection_name):
+            # A real collection already owns the stable name. Publish through
+            # a separate alias so the old index remains reachable until the
+            # replacement alias exists.
+            return current_alias
+        return collection_name
+
+    def _delete_collection_quietly(
+        self,
+        collection_name: str,
+        description: str,
+    ) -> None:
+        try:
+            self._delete_collection_if_exists(collection_name)
+        except Exception:
+            logger.warning(
+                "Could not delete %s '%s'.",
+                description,
+                collection_name,
+                exc_info=True,
+            )
+
+    def _alias_targets(self) -> dict[str, str]:
+        get_aliases = getattr(self.client, "get_aliases", None)
+        if get_aliases is None:
+            return {}
+        response = get_aliases()
+        return {
+            alias.alias_name: alias.collection_name
+            for alias in response.aliases
+        }
+
+    def _update_aliases(
+        self,
+        operations: Sequence[CreateAliasOperation | DeleteAliasOperation],
+    ) -> None:
+        update_aliases = getattr(self.client, "update_collection_aliases", None)
+        if update_aliases is None:
+            raise RuntimeError("Qdrant client does not support collection aliases")
+        update_aliases(change_aliases_operations=operations)
+
+    def _delete_collection_if_exists(self, collection_name: str) -> None:
+        try:
+            if self.client.collection_exists(collection_name=collection_name):
+                self.client.delete_collection(collection_name=collection_name)
+        finally:
+            self._text_indexed_collections.discard(collection_name)
+            self._text_index_failed_collections.discard(collection_name)
 
     def build_points(
         self,

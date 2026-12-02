@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from qdrant_client.models import PointStruct
 
 from src.chunking import limits
+from src.chunking.chunker import ASTChunker
 from src.embed.embedder import EmbeddingService
 from src.qdrant.qdrant import QdrantService
 
@@ -61,3 +62,27 @@ def test_qdrant_splits_large_upserts_into_safe_batches():
 
     assert len(batches) > 1
     assert all(len(batch) > 0 for batch in batches)
+
+
+def test_scope_fragments_use_their_own_source_locations():
+    source = (
+        "class Sample:\n"
+        "    value = 1\n"
+        "\n"
+        "    def method(self):\n"
+        "        return 1\n"
+        "\n"
+        "    trailing = 2\n"
+    )
+
+    chunks = list(ASTChunker().chunk_file(source, "python", "sample.py"))
+    prefix = next(chunk for chunk in chunks if chunk.text.startswith("class Sample"))
+    suffix = next(chunk for chunk in chunks if chunk.text == "trailing = 2")
+
+    assert prefix.metadata["start_line"] == 1
+    assert prefix.metadata["end_line"] == 2
+    assert suffix.metadata["start_line"] == 7
+    assert suffix.metadata["end_line"] == 7
+    suffix_start = source.index("trailing = 2")
+    assert suffix.metadata["start_byte"] == suffix_start
+    assert suffix.metadata["end_byte"] == suffix_start + len("trailing = 2")

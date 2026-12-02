@@ -1,8 +1,13 @@
 from src.chunking.config import CHUNK_NODE_TYPES, CLASS_NODE_TYPES
+from src.chunking.limits import (
+    TARGET_CHUNK_TOKENS,
+    split_text_with_overlap,
+    token_count,
+)
 from src.chunking.metadata import build_metadata
-from src.chunking.parser_factory import ParserFactory
 from src.chunking.models import Chunk
-from src.chunking.limits import token_count, split_text_by_tokens, MAX_CHUNK_TOKENS
+from src.chunking.parser_factory import ParserFactory
+
 
 class ASTChunker:
     def __init__(self):
@@ -23,14 +28,67 @@ class ASTChunker:
             name = node.child_by_field_name("name")
             return source[name.start_byte:name.end_byte].decode() if name else None
 
-        def make_chunk(text, node, symbol, parent, node_type):
+        def make_chunk(
+            text,
+            node,
+            symbol,
+            parent,
+            node_type,
+            start_byte=None,
+            end_byte=None,
+        ):
             return Chunk(
                 text=text,
                 metadata=build_metadata(
-                    file_path=file_path, language=language, node=node,
-                    symbol=symbol, parent=parent, node_type=node_type, text=text,
-                )
+                    file_path=file_path,
+                    language=language,
+                    node=node,
+                    symbol=symbol,
+                    parent=parent,
+                    node_type=node_type,
+                    text=text,
+                    start_byte=start_byte,
+                    end_byte=end_byte,
+                    source=source,
+                ),
             )
+
+        def split_chunk(
+            text,
+            node,
+            symbol,
+            parent,
+            node_type,
+            start_byte=None,
+            end_byte=None,
+        ):
+            for piece in split_text_with_overlap(
+                text,
+                max_tokens=TARGET_CHUNK_TOKENS,
+            ):
+                yield make_chunk(
+                    piece,
+                    node,
+                    symbol,
+                    parent,
+                    node_type,
+                    start_byte=start_byte,
+                    end_byte=end_byte,
+                )
+
+        def nearest_chunk_nodes(node):
+            """Find nested AST chunks without descending into another chunk."""
+            found = []
+
+            def collect(current):
+                for child in current.children:
+                    if child.type in chunk_nodes:
+                        found.append(child)
+                    else:
+                        collect(child)
+
+            collect(node)
+            return found
 
         def visit(node, parent=None):
             if node.type in chunk_nodes:
@@ -38,16 +96,42 @@ class ASTChunker:
                 symbol = node_name(node)
                 next_parent = symbol if node.type in class_nodes else parent
 
-                if token_count(text) > MAX_CHUNK_TOKENS:
-                    yielded_child = False
-                    for child in node.children:
-                        if child.type in chunk_nodes:
-                            yielded_child = True
-                        yield from visit(child, next_parent)
+                def emit_scope_fragment(start_byte, end_byte):
+                    raw = source[start_byte:end_byte]
+                    if not raw:
+                        return
+                    leading = len(raw) - len(raw.lstrip())
+                    trailing = len(raw) - len(raw.rstrip())
+                    fragment_start = start_byte + leading
+                    fragment_end = end_byte - trailing
+                    if fragment_start >= fragment_end:
+                        return
+                    text = source[fragment_start:fragment_end].decode()
+                    yield from split_chunk(
+                        text,
+                        node,
+                        symbol,
+                        parent,
+                        node.type,
+                        start_byte=fragment_start,
+                        end_byte=fragment_end,
+                    )
 
-                    if not yielded_child:
-                        for piece in split_text_by_tokens(text):
-                            yield make_chunk(piece, node, symbol, parent, node.type)
+                nested_chunks = nearest_chunk_nodes(node)
+                if nested_chunks:
+                    # Index scope declarations/content separately from methods to
+                    # avoid storing the same class/function body twice.
+                    cursor = node.start_byte
+                    for child in nested_chunks:
+                        yield from emit_scope_fragment(cursor, child.start_byte)
+                        yield from visit(child, next_parent)
+                        cursor = child.end_byte
+
+                    yield from emit_scope_fragment(cursor, node.end_byte)
+                    return
+
+                if token_count(text) > TARGET_CHUNK_TOKENS:
+                    yield from split_chunk(text, node, symbol, parent, node.type)
                     return
 
                 yield make_chunk(text, node, symbol, parent, node.type)
@@ -59,14 +143,23 @@ class ASTChunker:
                 yield from visit(child, parent)
 
         yield from visit(tree.root_node)
-        yield from self.extract_module_level(tree.root_node, source, chunk_nodes, file_path, language)
+        yield from self.extract_module_level(
+            tree.root_node,
+            source,
+            chunk_nodes,
+            file_path,
+            language,
+        )
 
     def extract_module_level(self, root, source, chunk_nodes, file_path, language):
         chunks = []
         cursor = 0
 
         def emit(text):
-            for piece in split_text_by_tokens(text):
+            for piece in split_text_with_overlap(
+                text,
+                max_tokens=TARGET_CHUNK_TOKENS,
+            ):
                 chunks.append(
                     Chunk(
                         text=piece,
@@ -76,7 +169,7 @@ class ASTChunker:
                             "node_type": "module_level",
                             "symbol": None,
                             "parent": None,
-                        }
+                        },
                     )
                 )
 
