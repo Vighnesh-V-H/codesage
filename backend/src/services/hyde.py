@@ -1,68 +1,75 @@
 from __future__ import annotations
 
 import logging
-import threading
-import time
-from collections import OrderedDict
 from typing import Any
 
 from src.core.config import config
+from src.prompts.cache import PromptResponseCache
+from src.prompts.registry import HYDE_QUERY_PROMPT, PromptDefinition
 
 logger = logging.getLogger(__name__)
 
 
 class HyDEQueryTransformer:
-    """Create and cache concise hypothetical code passages for HyDE retrieval."""
+    """Generate hypothetical passages using a versioned prompt and response cache."""
 
     def __init__(
         self,
         client: Any,
         model: str | None = None,
         timeout_seconds: float | None = None,
-        cache_size: int = 256,
-        cache_ttl_seconds: int = 3600,
+        cache_size: int | None = None,
+        cache_ttl_seconds: int | None = None,
+        prompt: PromptDefinition = HYDE_QUERY_PROMPT,
     ) -> None:
         self.client = client
         self.model = model or config.HYDE_MODEL or config.AGENTIC_MODEL
-        self.timeout_seconds = timeout_seconds or config.HYDE_TIMEOUT_SECONDS
-        self.cache_size = max(1, cache_size)
-        self.cache_ttl_seconds = max(1, cache_ttl_seconds)
-        self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
-        self._lock = threading.Lock()
+        self.timeout_seconds = (
+            config.HYDE_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        )
+        self.prompt = prompt
+        self._cache: PromptResponseCache[str | None] = PromptResponseCache(
+            max_size=(
+                config.PROMPT_CACHE_SIZE if cache_size is None else cache_size
+            ),
+            ttl_seconds=(
+                config.PROMPT_CACHE_TTL_SECONDS
+                if cache_ttl_seconds is None
+                else cache_ttl_seconds
+            ),
+        )
 
     def transform(self, query: str) -> str | None:
         normalized_query = query.strip()
         if not normalized_query:
             return None
 
-        now = time.monotonic()
-        with self._lock:
-            cached = self._cache.get(normalized_query)
-            if cached is not None:
-                created_at, hypothetical = cached
-                if now - created_at < self.cache_ttl_seconds:
-                    self._cache.move_to_end(normalized_query)
-                    return hypothetical
-                del self._cache[normalized_query]
+        generation_parameters = {"temperature": 0, "max_tokens": 160}
+        cache_key = self.prompt.cache_key(
+            model=self.model,
+            input_text=normalized_query,
+            generation_parameters=generation_parameters,
+        )
+        return self._cache.get_or_compute(
+            cache_key,
+            lambda: self._generate(normalized_query, generation_parameters),
+        )
 
+    def _generate(
+        self,
+        query: str,
+        generation_parameters: dict[str, Any],
+    ) -> str | None:
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
+                # Keep the invariant system prefix first and put per-request data
+                # in a separate user message to enable provider-side prefix caching.
                 messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "Write a concise hypothetical code-repository passage that would "
-                            "directly answer the user's question. Include plausible technical "
-                            "terms, identifiers, and implementation details useful for semantic "
-                            "retrieval. Do not answer the question, invent file paths, or use "
-                            "markdown fences. Return only the passage."
-                        ),
-                    },
-                    {"role": "user", "content": normalized_query},
+                    {"role": "system", "content": self.prompt.render()},
+                    {"role": "user", "content": query},
                 ],
-                temperature=0,
-                max_tokens=160,
+                **generation_parameters,
                 timeout=self.timeout_seconds,
             )
             message = response.choices[0].message.content
@@ -71,13 +78,4 @@ class HyDEQueryTransformer:
             logger.warning("HyDE generation failed; using the original query.", exc_info=True)
             return None
 
-        if not hypothetical:
-            return None
-
-        with self._lock:
-            self._cache[normalized_query] = (time.monotonic(), hypothetical)
-            self._cache.move_to_end(normalized_query)
-            while len(self._cache) > self.cache_size:
-                self._cache.popitem(last=False)
-
-        return hypothetical
+        return hypothetical or None
