@@ -14,6 +14,8 @@ class Config(BaseSettings):
     HYDE_ENABLED: bool = False
     HYDE_MODEL: str | None = None
     HYDE_TIMEOUT_SECONDS: float = 5.0
+    PROMPT_CACHE_TTL_SECONDS: int = 3600
+    PROMPT_CACHE_SIZE: int = 256
     RAG_RERANK_CANDIDATE_LIMIT: int = 50
     RAG_RESULT_CACHE_TTL_SECONDS: int = 20
     RAG_RESULT_CACHE_SIZE: int = 256
