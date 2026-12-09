@@ -5,6 +5,8 @@ from transformers import AutoTokenizer
 
 EMBED_MODEL_ID = "nvidia/llama-nemotron-embed-1b-v2"
 MAX_CHUNK_TOKENS = 1500
+TARGET_CHUNK_TOKENS = 900
+CHUNK_OVERLAP_TOKENS = 64
 
 try:
     _tokenizer = AutoTokenizer.from_pretrained(EMBED_MODEL_ID)
@@ -102,3 +104,41 @@ def split_text_by_tokens(text: str, max_tokens: int = MAX_CHUNK_TOKENS):
         chunks.append("\n".join(current))
 
     return [chunk.strip() for chunk in chunks if chunk and chunk.strip()]
+
+
+def _tail_by_tokens(text: str, max_tokens: int) -> str:
+    tail: list[str] = []
+    for line in reversed(text.splitlines()):
+        candidate = "\n".join([line, *tail])
+        if token_count(candidate) > max_tokens:
+            break
+        tail.insert(0, line)
+    return "\n".join(tail)
+
+
+def split_text_with_overlap(
+    text: str,
+    max_tokens: int = TARGET_CHUNK_TOKENS,
+    overlap_tokens: int = CHUNK_OVERLAP_TOKENS,
+) -> list[str]:
+    """Split long text into bounded chunks with a small line-aligned overlap."""
+    if not text or not text.strip():
+        return []
+    if token_count(text) <= max_tokens:
+        return [text]
+
+    overlap = max(0, min(overlap_tokens, max_tokens // 4))
+    base_limit = max(1, max_tokens - overlap)
+    chunks = split_text_by_tokens(text, max_tokens=base_limit)
+    if overlap == 0 or len(chunks) < 2:
+        return chunks
+
+    overlapped: list[str] = []
+    for chunk in chunks:
+        if overlapped:
+            context = _tail_by_tokens(overlapped[-1], overlap)
+            candidate = f"{context}\n{chunk}" if context else chunk
+            if token_count(candidate) <= max_tokens:
+                chunk = candidate
+        overlapped.append(chunk)
+    return overlapped

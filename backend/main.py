@@ -108,7 +108,8 @@ def retrieve(req: RetrieveRequest):
     repo_id = get_repo_id(req.repo_url)
     collection_name = repo_id
 
-    if not qdrant_client.collection_exists(collection_name):
+    resolved_collection_name = qdrant_service.resolve_collection_name(collection_name)
+    if resolved_collection_name is None:
         raise HTTPException(
             status_code=404,
             detail=f"Collection '{collection_name}' not found. Embed the repo first.",

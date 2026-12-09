@@ -27,7 +27,7 @@ class EmbeddingService:
         chunk_list = [chunks] if is_single else chunks
         resolved_model = model or config.EMBEDDING_MODEL
 
-        texts = [c.text if isinstance(c, Chunk) else c for c in chunk_list]
+        texts = [self._embedding_text(c) if isinstance(c, Chunk) else c for c in chunk_list]
         texts = self._normalize_texts(texts)
 
         embeddings = self._request_embeddings_batched(
@@ -37,6 +37,21 @@ class EmbeddingService:
             dimensions=dimensions,
         )
         return embeddings[0] if is_single else embeddings
+
+    @staticmethod
+    def _embedding_text(chunk: Chunk) -> str:
+        metadata = chunk.metadata
+        context = [
+            f"File: {metadata['file_path']}" if metadata.get("file_path") else None,
+            f"Language: {metadata['language']}" if metadata.get("language") else None,
+            f"Symbol: {metadata['symbol']}" if metadata.get("symbol") else None,
+            f"Enclosing symbol: {metadata['parent']}" if metadata.get("parent") else None,
+        ]
+        prefix = "\n".join(value for value in context if value)
+        contextual_text = f"{prefix}\n\nCode:\n{chunk.text}" if prefix else chunk.text
+        # Keep structural context where possible without ever exceeding the model's
+        # embedding limit, even for unusually long file paths or symbol names.
+        return contextual_text if token_count(contextual_text) <= MAX_CHUNK_TOKENS else chunk.text
 
     def _normalize_texts(self, texts: list[str]) -> list[str]:
         normalized: list[str] = []
